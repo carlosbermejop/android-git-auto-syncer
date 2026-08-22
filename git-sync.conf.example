@@ -1,0 +1,8 @@
+# git-sync config: one "name=absolute-path" entry per repo, per line.
+# Blank lines and lines starting with # are ignored.
+#
+# Absolute paths only — see README.md for how to find the right path
+# on Termux, macOS, and Windows.
+
+obsidian=/absolute/path/to/Obsidian/obsidian-vault
+retroarch=/absolute/path/to/saves

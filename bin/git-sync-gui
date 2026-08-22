@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Steam injects LD_PRELOAD (its overlay renderer) into every process it
+# launches, including this script. It's irrelevant here and 32-bit-only,
+# so ld.so logs a harmless but noisy warning on every child process (git,
+# zenity, ...) that ends up captured in the result dialog. Drop it.
+unset LD_PRELOAD
+
+log="$HOME/.cache/git-sync-gui.log"
+mkdir -p "$(dirname "$log")"
+log() { echo "$(date -Is) $*" >>"$log"; }
+
+log "=== run: $* (DISPLAY=${DISPLAY:-<unset>} WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-<unset>} XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-<unset>}) ==="
+
+# Steam Deck Game Mode runs shortcuts under gamescope, and the launched
+# process sometimes doesn't inherit the compositor's display environment
+# variables (unlike a normal Desktop Mode session), which makes zenity fail
+# to open a window with no visible error since there's no terminal in Game
+# Mode. Auto-detect and export them from the running sockets if unset.
+if [[ -z "${WAYLAND_DISPLAY:-}" && -n "${XDG_RUNTIME_DIR:-}" ]]; then
+	wd="$(command ls "$XDG_RUNTIME_DIR" 2>/dev/null | grep -m1 '^wayland-[0-9]*$' || true)"
+	[[ -n "$wd" ]] && export WAYLAND_DISPLAY="$wd"
+fi
+if [[ -z "${DISPLAY:-}" ]]; then
+	xd="$(command ls /tmp/.X11-unix 2>/dev/null | grep -m1 '^X[0-9]*$' || true)"
+	[[ -n "$xd" ]] && export DISPLAY=":${xd#X}"
+fi
+log "resolved DISPLAY=${DISPLAY:-<unset>} WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-<unset>}"
+
+usage() {
+	zenity --error --title "git-sync" --text "Usage: git-sync-gui <pull|push|status> <name>" 2>>"$log"
+}
+
+cmd="${1:-}"
+name="${2:-}"
+
+if [[ -z "$cmd" || -z "$name" ]]; then
+	log "missing arguments"
+	usage
+	exit 1
+fi
+
+if ! command -v zenity >/dev/null 2>&1; then
+	log "zenity not found on \$PATH"
+	exit 1
+fi
+log "zenity version: $(zenity --version 2>&1 || true)"
+
+# Steam launches this script directly (no login/interactive shell), so
+# ~/.bashrc PATH additions never apply. git-sync lives next to this script,
+# so prefer that copy and only fall back to $PATH if it's not there.
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -x "$script_dir/git-sync" ]]; then
+	git_sync="$script_dir/git-sync"
+elif command -v git-sync >/dev/null 2>&1; then
+	git_sync="git-sync"
+else
+	log "git-sync not found next to this script or on \$PATH"
+	zenity --error --title "git-sync" --text "git-sync not found next to this script or on \$PATH." 2>>"$log"
+	exit 1
+fi
+
+out="$(mktemp)"
+rc="$(mktemp)"
+trap 'rm -f "$out" "$rc"' EXIT
+
+( "$git_sync" "$cmd" "$name" >"$out" 2>&1; echo $? >"$rc"; echo 100 ) \
+	| zenity --progress --title="git-sync" --text="Running $cmd $name..." \
+		--pulsate --auto-close --no-cancel --width=350 2>>"$log" || log "progress dialog exited non-zero: $?"
+
+status="$(cat "$rc")"
+output="$(cat "$out")"
+log "git-sync exit status: $status"
+
+if [[ "$status" -eq 0 ]]; then
+	title="git-sync $cmd $name - OK"
+else
+	title="git-sync $cmd $name - FAILED"
+fi
+
+# Result dialog with a fallback chain: some zenity builds (seen on Deck's
+# gamescope Game Mode session) reject flag combinations that work fine on
+# a full desktop, with no more detail than "This option is not available."
+# Each step drops more flags/features until one works.
+if zenity --text-info --title="$title" --width=700 --height=450 <<<"$output" 2>>"$log"; then
+	:
+elif zenity --text-info --title="$title" <<<"$output" 2>>"$log"; then
+	log "text-info needed to drop --width/--height"
+else
+	log "text-info failed outright, falling back to --info"
+	zenity --info --title="$title" --text="${output:0:2000}" 2>>"$log" \
+		|| log "info fallback also failed: $?"
+fi
+
+exit "$status"

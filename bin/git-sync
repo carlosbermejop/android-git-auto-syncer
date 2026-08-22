@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+	cat <<'EOF'
+Usage: git-sync <pull|push|status> <name|--all>
+
+Commands:
+  pull <name|--all>    Fetch and fast-forward-merge the repo(s).
+  push <name|--all>    Commit any local changes and push the repo(s).
+  status <name|--all>  Print a short git status for the repo(s).
+
+Config file (name=absolute-path per line) is read from:
+  $GIT_SYNC_CONFIG, if set
+  ~/.config/git-sync/config, otherwise
+EOF
+}
+
+resolve_config() {
+	if [[ -n "${GIT_SYNC_CONFIG:-}" ]]; then
+		echo "$GIT_SYNC_CONFIG"
+		return
+	fi
+	echo "$HOME/.config/git-sync/config"
+}
+
+load_path() {
+	local name="$1" config="$2" line key value
+	while IFS= read -r line || [[ -n "$line" ]]; do
+		[[ -z "$line" || "$line" == \#* ]] && continue
+		key="${line%%=*}"
+		value="${line#*=}"
+		if [[ "$key" == "$name" ]]; then
+			echo "$value"
+			return 0
+		fi
+	done <"$config"
+	return 1
+}
+
+all_names() {
+	local config="$1" line
+	while IFS= read -r line || [[ -n "$line" ]]; do
+		[[ -z "$line" || "$line" == \#* ]] && continue
+		echo "${line%%=*}"
+	done <"$config"
+}
+
+do_pull() {
+	local name="$1" path="$2"
+	echo "==> [$name] pull"
+	if ! git -C "$path" fetch; then
+		echo "FAILED [$name]: fetch failed. Check network/remote config at $path"
+		return 1
+	fi
+	if ! git -C "$path" pull --ff-only; then
+		echo "FAILED [$name]: cannot fast-forward (diverged history or conflict)."
+		echo "  Resolve manually, e.g.: git -C \"$path\" status"
+		return 1
+	fi
+}
+
+do_push() {
+	local name="$1" path="$2"
+	echo "==> [$name] push"
+	git -C "$path" add -A
+	if git -C "$path" diff --cached --quiet; then
+		echo "  nothing to commit"
+	else
+		git -C "$path" commit -m "Auto-sync from $(hostname) on $(date)"
+	fi
+	if ! git -C "$path" push; then
+		echo "FAILED [$name]: push rejected (remote has new commits?)."
+		echo "  Run: git-sync pull $name"
+		return 1
+	fi
+}
+
+do_status() {
+	local name="$1" path="$2"
+	echo "==> [$name] status"
+	git -C "$path" status -sb
+}
+
+main() {
+	if [[ $# -lt 2 ]]; then
+		usage
+		exit 1
+	fi
+
+	local cmd="$1" target="$2" config
+	config="$(resolve_config)"
+
+	if [[ ! -f "$config" ]]; then
+		echo "No config file found at: $config"
+		echo "Copy git-sync.conf.example to that path (or set \$GIT_SYNC_CONFIG) and edit it."
+		exit 1
+	fi
+
+	local action
+	case "$cmd" in
+	pull) action=do_pull ;;
+	push) action=do_push ;;
+	status) action=do_status ;;
+	*)
+		usage
+		exit 1
+		;;
+	esac
+
+	local -a names
+	if [[ "$target" == "--all" ]]; then
+		mapfile -t names < <(all_names "$config")
+	else
+		names=("$target")
+	fi
+
+	local failed=()
+	local name path
+	for name in "${names[@]}"; do
+		if ! path="$(load_path "$name" "$config")"; then
+			echo "FAILED [$name]: not found in config $config"
+			failed+=("$name")
+			continue
+		fi
+		if [[ ! -d "$path" ]]; then
+			echo "FAILED [$name]: path does not exist: $path"
+			failed+=("$name")
+			continue
+		fi
+		if ! "$action" "$name" "$path"; then
+			failed+=("$name")
+		fi
+	done
+
+	if [[ ${#failed[@]} -gt 0 ]]; then
+		echo ""
+		echo "Repos needing attention: ${failed[*]}"
+		exit 1
+	fi
+}
+
+main "$@"
